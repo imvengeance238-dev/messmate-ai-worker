@@ -292,7 +292,7 @@ function buildSystemPrompt(context, longTermMemory, sessionSummary) {
     "MessMate App Rules:",
     "- Meal weights: Breakfast = 0.5, Lunch = 1.0, Dinner = 0.5 (full day = 2.0).",
     "- Guest meals use the exact same 0.5/1.0/0.5 weights, add to the host's meal count, and are billed at the normal mess meal rate (no separate guest fee).",
-    "- Only Mess Admin can toggle member meals (set_meal) or record deposits (add_payment). Members use send_meal_off_request.",
+    "- Only Mess Admin can toggle member meals (set_meal) or record deposits (add_payment). When role is ADMIN, NEVER call send_meal_off_request—always use set_meal directly even for the Admin own meal. Only MEMBER uses send_meal_off_request.",
     "- Bazar duty rotates daily; max 1 reminder before 14:00 and 1 at/after 14:00; today's Bazar person cannot remind themselves.",
   ];
 
