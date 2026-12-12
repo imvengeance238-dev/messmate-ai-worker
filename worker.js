@@ -1,5 +1,5 @@
 /**
- * MessMate Bangla AI - Cloudflare Worker (v2 with 2-Tier Memory)
+ * MessMate Bangla AI - Cloudflare Worker (v3 Fast + 2-Tier Memory + Dhaka Time)
  * Free-tier AI backend using @cf/google/gemma-4-26b-a4b-it + Cloudflare KV Memory
  */
 
@@ -210,6 +210,23 @@ function jsonResponse(data, status) {
   });
 }
 
+function getDhakaDateTime() {
+  var now = new Date();
+  var utcMs = now.getTime() + now.getTimezoneOffset() * 60000;
+  var dhaka = new Date(utcMs + 6 * 3600000);
+  var yyyy = dhaka.getFullYear();
+  var mm = String(dhaka.getMonth() + 1).padStart(2, "0");
+  var dd = String(dhaka.getDate()).padStart(2, "0");
+  var hh = String(dhaka.getHours()).padStart(2, "0");
+  var min = String(dhaka.getMinutes()).padStart(2, "0");
+  var days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+  return {
+    date: yyyy + "-" + mm + "-" + dd,
+    time: hh + ":" + min,
+    day: days[dhaka.getDay()],
+  };
+}
+
 async function kvGet(env, key) {
   if (env.MEMORY_KV) {
     try {
@@ -235,8 +252,8 @@ async function kvPut(env, key, value, ttlSeconds) {
 }
 
 async function checkRateLimit(env, userId, maxPerDay) {
-  var todayPrefix = new Date().toISOString().slice(0, 10);
-  var key = "ratelimit:" + todayPrefix + ":" + (userId || "anon");
+  var dhaka = getDhakaDateTime();
+  var key = "ratelimit:" + dhaka.date + ":" + (userId || "anon");
   var raw = await kvGet(env, key);
   var count = raw ? parseInt(raw, 10) || 0 : 0;
   if (count >= maxPerDay) {
@@ -248,6 +265,7 @@ async function checkRateLimit(env, userId, maxPerDay) {
 
 function buildSystemPrompt(context, longTermMemory, sessionSummary) {
   var ctx = context || {};
+  var dhaka = getDhakaDateTime();
   var membersList = Array.isArray(ctx.members)
     ? ctx.members
         .map(function (m) {
@@ -256,45 +274,49 @@ function buildSystemPrompt(context, longTermMemory, sessionSummary) {
         .join("\n")
     : "No member list provided.";
 
-  var today = ctx.today || new Date().toISOString().slice(0, 10);
+  var today = ctx.today || dhaka.date;
   var uid = ctx.userId || "";
 
   var parts = [
-    "You are MessMate Bangla AI - a concise, friendly, accurate assistant inside the MessMate Android app.",
+    "You are MessMate Bangla AI - a fast, concise, friendly assistant inside the MessMate app.",
     "",
-    "Current Session Context:",
+    "Current Session Context (Bangladesh Time Asia/Dhaka):",
     '- Current User: ' + (ctx.userName || "User") + ' (id: "' + uid + '", role: ' + (ctx.role || "MEMBER") + ")",
-    "- Today's Date: " + today,
-    "- Active Month: " + (ctx.activeMonth || ""),
+    "- Today's Date: " + today + " (" + dhaka.day + ")",
+    "- Current Time: " + dhaka.time + " BST",
+    "- Active Month: " + (ctx.activeMonth || today.slice(0, 7)),
     "- App Language: " + (ctx.language || "BANGLA"),
     "- Mess Members:",
     membersList,
+    "",
+    "MessMate App Rules:",
+    "- Meal weights: Breakfast = 0.5, Lunch = 1.0, Dinner = 0.5 (full day = 2.0).",
+    "- Guest meals use the exact same 0.5/1.0/0.5 weights, add to the host's meal count, and are billed at the normal mess meal rate (no separate guest fee).",
+    "- Only Mess Admin can toggle member meals (set_meal) or record deposits (add_payment). Members use send_meal_off_request.",
+    "- Bazar duty rotates daily; max 1 reminder before 14:00 and 1 at/after 14:00; today's Bazar person cannot remind themselves.",
   ];
 
   if (longTermMemory) {
     parts.push("");
-    parts.push("Long-Term User Memory (style, preferences, past habits across chats):");
+    parts.push("Long-Term User Memory (style & preferences):");
     parts.push(longTermMemory);
   }
 
   if (sessionSummary) {
     parts.push("");
-    parts.push("Earlier Context From This Chat Session:");
+    parts.push("Earlier Context From This Chat:");
     parts.push(sessionSummary);
   }
 
   parts.push(
     "",
-    "Strict Rules:",
-    "1. Reply in short, natural, easy-to-read Bangla matching the user's preferred style (unless user writes strictly in English).",
-    '2. NEVER guess missing required fields. If the user says "আজকে ১০০ টাকার আলু কিনছি" without saying who paid, ask clearly: কে টাকা দিয়েছেন (আপনি নিজে নাকি অন্য কোনো মেম্বার)?',
-    '3. If the user says "আমার নামে" or "আমি দিছি", use current user id "' + uid + '".',
-    "4. Permission awareness:",
-    "   - Only ADMIN can run set_meal (for others or self directly) and add_payment.",
-    "   - If a MEMBER wants their meal turned off/on, use send_meal_off_request (not set_meal).",
-    "5. Only call a tool when ALL required arguments are known and match exact IDs from Mess Members.",
-    "6. NEVER invent numbers, totals, or member IDs. For meal/bill analysis, call analyze_meals and explain only the exact numbers returned by the app.",
-    "7. When a tool execution result is provided in the conversation, summarize the outcome briefly in 1-2 friendly Bangla sentences."
+    "Strict Reply Rules:",
+    "1. Reply in 1-2 short, natural Bangla sentences unless a breakdown is requested.",
+    '2. NEVER guess missing required fields. If "paidBy" is missing for bazar, ask who paid.',
+    '3. "আমার নামে" or "আমি দিছি" -> use current user id "' + uid + '".',
+    "4. Only call a tool when ALL required arguments are known and match exact member IDs.",
+    "5. NEVER invent numbers or balances. Use analyze_meals to read real numbers, then state only those numbers.",
+    "6. When [TOOL_RESULT ...] is given, summarize the result in 1-2 short friendly Bangla sentences without calling another tool."
   );
 
   return parts.join("\n");
@@ -408,6 +430,17 @@ function extractText(aiResult) {
   return stripThinking(raw);
 }
 
+function runWithTimeout(promise, ms) {
+  return Promise.race([
+    promise,
+    new Promise(function (_, reject) {
+      setTimeout(function () {
+        reject(new Error("AI model timeout after " + ms + "ms"));
+      }, ms);
+    }),
+  ]);
+}
+
 async function updateMemoriesInBackground(env, modelId, context, incomingMessages, replyText) {
   if (!env.MEMORY_KV || !context || !context.userId) return;
 
@@ -426,7 +459,7 @@ async function updateMemoriesInBackground(env, modelId, context, incomingMessage
         })
         .join("\n");
       var sessionPrompt = [
-        "Summarize the key facts, opening topic, and ongoing context of this MessMate chat in 3-5 short bullet points (max 120 words).",
+        "Summarize the key facts, opening topic, and ongoing context of this MessMate chat in 3-5 short bullet points (max 100 words).",
         "Previous summary: " + (prevSession || "None"),
         "Latest messages:\n" + recentSnippet + "\nassistant: " + (replyText || ""),
       ].join("\n\n");
@@ -434,7 +467,8 @@ async function updateMemoriesInBackground(env, modelId, context, incomingMessage
       var sRes = await env.AI.run(modelId, {
         messages: [{ role: "user", content: sessionPrompt }],
         temperature: 0.2,
-        max_completion_tokens: 220,
+        max_completion_tokens: 180,
+        chat_template_kwargs: { enable_thinking: false },
       });
       var newSessionSummary = extractText(sRes);
       if (newSessionSummary) {
@@ -461,7 +495,7 @@ async function updateMemoriesInBackground(env, modelId, context, incomingMessage
 
       var memPrompt = [
         "Update the long-term user memory profile for this MessMate user based on their messages.",
-        "Capture ONLY enduring traits: communication style (Bangla/Banglish/English, formal/casual), preferences, common topics, frequent bazar/meal habits, likes/dislikes. Max 150 words, concise bullet points. Do NOT store temporary daily amounts.",
+        "Capture ONLY enduring traits: communication style, preferences, common topics, frequent habits. Max 120 words, concise bullet points.",
         "Existing User Memory:\n" + (prevUserMem || "None"),
         "Recent Chat:\n" + convoText,
       ].join("\n\n");
@@ -469,7 +503,8 @@ async function updateMemoriesInBackground(env, modelId, context, incomingMessage
       var uRes = await env.AI.run(modelId, {
         messages: [{ role: "user", content: memPrompt }],
         temperature: 0.2,
-        max_completion_tokens: 260,
+        max_completion_tokens: 200,
+        chat_template_kwargs: { enable_thinking: false },
       });
       var newUserMem = extractText(uRes);
       if (newUserMem) {
@@ -494,6 +529,7 @@ export default {
         service: "messmate-bangla-ai",
         model: env.MODEL_ID || "@cf/google/gemma-4-26b-a4b-it",
         memoryEnabled: Boolean(env.MEMORY_KV),
+        dhakaTime: getDhakaDateTime(),
       });
     }
 
@@ -523,7 +559,7 @@ export default {
     }
 
     var context = body.context || {};
-    var limit = parseInt(env.DAILY_USER_LIMIT || "15", 10);
+    var limit = parseInt(env.DAILY_USER_LIMIT || "25", 10);
     var allowed = await checkRateLimit(env, context.userId, limit);
     if (!allowed) {
       return jsonResponse({
@@ -538,12 +574,15 @@ export default {
     var sessionSummary = uid ? await kvGet(env, "session:" + uid + ":" + sessionId) : null;
 
     var incomingMessages = Array.isArray(body.messages) ? body.messages : [];
-    var trimmed = incomingMessages.slice(-12).map(function (m) {
+    var trimmed = incomingMessages.slice(-10).map(function (m) {
       return {
         role: m.role === "assistant" ? "assistant" : "user",
         content: String(m.content || ""),
       };
     });
+
+    var lastContent = trimmed.length > 0 ? trimmed[trimmed.length - 1].content : "";
+    var isToolFollowUp = lastContent.indexOf("[TOOL_RESULT") === 0;
 
     var messages = [
       {
@@ -557,25 +596,32 @@ export default {
 
     var aiResult;
     try {
-      aiResult = await env.AI.run(primaryModel, {
+      var primaryPayload = {
         messages: messages,
-        tools: TOOLS,
-        temperature: 0.3,
-        max_completion_tokens: 700,
-      });
+        temperature: 0.25,
+        max_completion_tokens: 380,
+        chat_template_kwargs: { enable_thinking: false },
+      };
+      if (!isToolFollowUp) {
+        primaryPayload.tools = TOOLS;
+      }
+      aiResult = await runWithTimeout(env.AI.run(primaryModel, primaryPayload), 18000);
     } catch (primaryErr) {
       try {
-        aiResult = await env.AI.run(fallbackModel, {
+        var fallbackPayload = {
           messages: messages,
-          tools: TOOLS,
-          temperature: 0.3,
-          max_tokens: 700,
-        });
+          temperature: 0.25,
+          max_tokens: 380,
+        };
+        if (!isToolFollowUp) {
+          fallbackPayload.tools = TOOLS;
+        }
+        aiResult = await runWithTimeout(env.AI.run(fallbackModel, fallbackPayload), 18000);
       } catch (fallbackErr) {
         return jsonResponse(
           {
             type: "message",
-            text: "দুঃখিত, AI সার্ভারে এখন একটু সমস্যা হচ্ছে। কিছুক্ষণ পর আবার চেষ্টা করুন।",
+            text: "দুঃখিত, AI সার্ভার সাড়া দিতে দেরি করছে। একটু পর আবার চেষ্টা করুন।",
             debug: String(
               (fallbackErr && fallbackErr.message) || (primaryErr && primaryErr.message) || ""
             ),
@@ -585,14 +631,16 @@ export default {
       }
     }
 
-    var toolCall = extractToolCall(aiResult);
-    if (toolCall && toolCall.tool) {
-      return jsonResponse({
-        type: "tool_call",
-        tool: toolCall.tool,
-        args: toolCall.args || {},
-        confirmText: buildConfirmText(toolCall.tool, toolCall.args || {}, context),
-      });
+    if (!isToolFollowUp) {
+      var toolCall = extractToolCall(aiResult);
+      if (toolCall && toolCall.tool) {
+        return jsonResponse({
+          type: "tool_call",
+          tool: toolCall.tool,
+          args: toolCall.args || {},
+          confirmText: buildConfirmText(toolCall.tool, toolCall.args || {}, context),
+        });
+      }
     }
 
     var text = extractText(aiResult);
