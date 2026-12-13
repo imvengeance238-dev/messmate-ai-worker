@@ -455,7 +455,10 @@ async function updateMemoriesInBackground(env, modelId, context, incomingMessage
       var recentSnippet = incomingMessages
         .slice(-6)
         .map(function (m) {
-          return m.role + ": " + m.content;
+          var c = Array.isArray(m.content)
+            ? m.content.filter(function (p) { return p && p.type === "text"; }).map(function (p) { return p.text; }).join(" ")
+            : String(m.content || "");
+          return m.role + ": " + c;
         })
         .join("\n");
       var sessionPrompt = [
@@ -489,7 +492,10 @@ async function updateMemoriesInBackground(env, modelId, context, incomingMessage
       var convoText = incomingMessages
         .slice(-8)
         .map(function (m) {
-          return m.role + ": " + m.content;
+          var c = Array.isArray(m.content)
+            ? m.content.filter(function (p) { return p && p.type === "text"; }).map(function (p) { return p.text; }).join(" ")
+            : String(m.content || "");
+          return m.role + ": " + c;
         })
         .join("\n");
 
@@ -584,12 +590,47 @@ export default {
     var lastContent = trimmed.length > 0 ? trimmed[trimmed.length - 1].content : "";
     var isToolFollowUp = lastContent.indexOf("[TOOL_RESULT") === 0;
 
-    var messages = [
-      {
-        role: "system",
-        content: buildSystemPrompt(context, longTermMemory, sessionSummary),
-      },
-    ].concat(trimmed);
+    var attachment = body.attachment && typeof body.attachment === "object" ? body.attachment : null;
+    var textOnlyMessages = trimmed.map(function (m) {
+      return { role: m.role, content: m.content };
+    });
+    var primaryUserMessages = trimmed.map(function (m) {
+      return { role: m.role, content: m.content };
+    });
+
+    if (!isToolFollowUp && attachment && primaryUserMessages.length > 0) {
+      var lastIdx = primaryUserMessages.length - 1;
+      if (primaryUserMessages[lastIdx].role === "user") {
+        var attName = String(attachment.name || "file").slice(0, 120);
+        var attMime = String(attachment.mimeType || "application/octet-stream").slice(0, 80);
+        var attText = attachment.textContent ? String(attachment.textContent).slice(0, 12000) : "";
+        var attImg = attachment.imageBase64 ? String(attachment.imageBase64).replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, "") : "";
+
+        var basePrompt = String(primaryUserMessages[lastIdx].content || "").trim() || ("Please analyze this attached file: " + attName);
+        if (attText) {
+          basePrompt = basePrompt + "\n\n[Attached File: " + attName + " (" + attMime + ")]\n" + attText;
+        } else if (attImg) {
+          basePrompt = basePrompt + "\n[Attached Image/Document Page: " + attName + " (" + attMime + ")]";
+        }
+        textOnlyMessages[lastIdx].content = basePrompt;
+
+        if (attImg) {
+          primaryUserMessages[lastIdx].content = [
+            { type: "text", text: basePrompt },
+            { type: "image_url", image_url: { url: "data:image/jpeg;base64," + attImg } },
+          ];
+        } else {
+          primaryUserMessages[lastIdx].content = basePrompt;
+        }
+      }
+    }
+
+    var systemMsg = {
+      role: "system",
+      content: buildSystemPrompt(context, longTermMemory, sessionSummary),
+    };
+    var primaryMessages = [systemMsg].concat(primaryUserMessages);
+    var fallbackMessages = [systemMsg].concat(textOnlyMessages);
 
     var primaryModel = env.MODEL_ID || "@cf/google/gemma-4-26b-a4b-it";
     var fallbackModel = env.FALLBACK_MODEL_ID || "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
@@ -597,26 +638,26 @@ export default {
     var aiResult;
     try {
       var primaryPayload = {
-        messages: messages,
+        messages: primaryMessages,
         temperature: 0.25,
-        max_completion_tokens: 380,
+        max_completion_tokens: 450,
         chat_template_kwargs: { enable_thinking: false },
       };
       if (!isToolFollowUp) {
         primaryPayload.tools = TOOLS;
       }
-      aiResult = await runWithTimeout(env.AI.run(primaryModel, primaryPayload), 18000);
+      aiResult = await runWithTimeout(env.AI.run(primaryModel, primaryPayload), 22000);
     } catch (primaryErr) {
       try {
         var fallbackPayload = {
-          messages: messages,
+          messages: fallbackMessages,
           temperature: 0.25,
-          max_tokens: 380,
+          max_tokens: 450,
         };
         if (!isToolFollowUp) {
           fallbackPayload.tools = TOOLS;
         }
-        aiResult = await runWithTimeout(env.AI.run(fallbackModel, fallbackPayload), 18000);
+        aiResult = await runWithTimeout(env.AI.run(fallbackModel, fallbackPayload), 20000);
       } catch (fallbackErr) {
         return jsonResponse(
           {
