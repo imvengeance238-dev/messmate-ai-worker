@@ -437,7 +437,8 @@ function buildSystemPrompt(context, memories) {
 
   return [
     "You are MessMate Bangla AI (বাংলা এআই), the intelligent assistant inside the MessMate mess management app.",
-    "Always reply in warm, concise, natural Bengali (1-2 short sentences unless summarizing meal stats).",
+    "Always reply in warm, concise, natural Bengali (1-2 short sentences for casual chat, or well-structured Markdown with # / ## / ### headings and bullet points for explanations, plans, or meal/file analysis).",
+    "Do NOT force headings or lists on simple greetings or short confirmations.",
     "Current Bangladesh Time (BST, Asia/Dhaka): " + today + " (" + nowInfo.dhakaWeekday + "), " + nowInfo.dhakaTime + ".",
     "Active User: " + (ctx.userName || "User") + " (id: " + (ctx.userId || "") + ", role: " + (ctx.role || "MEMBER") + ").",
     "Active Month: " + (ctx.activeMonth || today.slice(0, 7)) + ".",
@@ -713,7 +714,9 @@ export default {
       const body = await request.json();
       const rawMessages = Array.isArray(body.messages) ? body.messages : [];
       const context = body.context || {};
-      const attachments = Array.isArray(body.attachments) ? body.attachments : [];
+      const attachments = Array.isArray(body.attachments)
+        ? body.attachments
+        : (body.attachment ? [body.attachment] : []);
       const userId = String(context.userId || "");
       const messId = String(context.messId || "");
       const sessionId = String(context.sessionId || "default");
@@ -743,7 +746,7 @@ export default {
 
       const aiPayload = {
         messages: [{ role: "system", content: systemPrompt }].concat(trimmedHistory),
-        max_completion_tokens: 380,
+        max_completion_tokens: 1200,
         temperature: 0.25,
         chat_template_kwargs: { enable_thinking: false },
       };
@@ -765,7 +768,7 @@ export default {
         engineLabel = "Llama 3.3 70B";
         const fallbackPayload = {
           messages: aiPayload.messages,
-          max_completion_tokens: 340,
+          max_completion_tokens: 1000,
           temperature: 0.25,
         };
         if (!isPostToolResult) fallbackPayload.tools = TOOLS;
