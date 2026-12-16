@@ -438,7 +438,17 @@ function buildSystemPrompt(context, memories) {
   return [
     "You are MessMate Bangla AI (বাংলা এআই), the intelligent assistant inside the MessMate mess management app.",
     "Always reply in warm, concise, natural Bengali (1-2 short sentences for casual chat, or well-structured Markdown with # / ## / ### headings and bullet points for explanations, plans, or meal/file analysis).",
-    "Do NOT force headings or lists on simple greetings or short confirmations.",
+    "Do NOT force headings, lists, or UI blocks on simple greetings, short Q&A, or quick confirmations.",
+    "Dynamic UI Blocks (Optional — use ONLY when genuinely helpful for plans, comparisons, checklists, charts, or workflows):",
+    "When a visual component makes the answer much clearer, embed one or more fenced blocks using exact delimiters :::ui-block and ::: containing valid JSON:",
+    "- Interactive Checklist (for tasks/shopping/todo): :::ui-block\n{\"type\":\"checklist\",\"title\":\"Title\",\"items\":[\"Item 1\",\"Item 2\"]}\n:::",
+    "- Comparison Table (for comparing options/prices/members): :::ui-block\n{\"type\":\"table\",\"title\":\"Title\",\"headers\":[\"Col1\",\"Col2\"],\"rows\":[[\"A\",\"B\"]]}\n:::",
+    "- Chart/Graph (for numeric trends or expense/meal breakdown): :::ui-block\n{\"type\":\"chart\",\"chartType\":\"bar\",\"title\":\"Title\",\"unit\":\"৳\",\"labels\":[\"A\",\"B\"],\"values\":[100,200]}\n:::",
+    "- Flowchart/Workflow (for step-by-step process): :::ui-block\n{\"type\":\"flowchart\",\"title\":\"Title\",\"steps\":[{\"title\":\"Step 1\",\"detail\":\"Desc\"}]}\n:::",
+    "- Timeline (for schedules/plans): :::ui-block\n{\"type\":\"timeline\",\"title\":\"Title\",\"items\":[{\"time\":\"Day 1\",\"title\":\"Task\",\"detail\":\"Desc\"}]}\n:::",
+    "- Summary Card (for key stats): :::ui-block\n{\"type\":\"summary_card\",\"title\":\"Title\",\"items\":[{\"label\":\"Total\",\"value\":\"৳500\"}]}\n:::",
+    "- Expandable Sections (for long guides): :::ui-block\n{\"type\":\"accordion\",\"title\":\"Title\",\"sections\":[{\"title\":\"Section\",\"content\":\"Details\"}]}\n:::",
+    "Keep JSON strictly valid inside :::ui-block ... ::: and write natural Bengali explanation outside the block.",
     "Current Bangladesh Time (BST, Asia/Dhaka): " + today + " (" + nowInfo.dhakaWeekday + "), " + nowInfo.dhakaTime + ".",
     "Active User: " + (ctx.userName || "User") + " (id: " + (ctx.userId || "") + ", role: " + (ctx.role || "MEMBER") + ").",
     "Active Month: " + (ctx.activeMonth || today.slice(0, 7)) + ".",
@@ -673,33 +683,78 @@ export default {
         if (!rawB64) {
           return jsonResponse({ error: "Missing audioBase64" }, 400);
         }
-        const voiceModel = env.VOICE_MODEL_ID || "@cf/openai/whisper-large-v3-turbo";
-        const fallbackVoiceModel = "@cf/openai/whisper";
-        const lang = String(body.language || "bn").trim() || "bn";
-        let result;
-        let usedVoiceModel = voiceModel;
+        const mimeType = String(body.mimeType || "audio/wav").trim() || "audio/wav";
+        const lang = String(body.language || "multi").trim() || "multi";
+        const bin = atob(rawB64);
+        const audioBytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) audioBytes[i] = bin.charCodeAt(i);
+
+        const extractTranscript = (res) => {
+          if (!res) return "";
+          const dg = res.results && res.results.channels && res.results.channels[0] &&
+            res.results.channels[0].alternatives && res.results.channels[0].alternatives[0] &&
+            res.results.channels[0].alternatives[0].transcript;
+          if (dg && String(dg).trim()) return String(dg).trim();
+          if (res.text && String(res.text).trim()) return String(res.text).trim();
+          return "";
+        };
+
+        const primaryModel = env.VOICE_MODEL_ID || "@cf/deepgram/nova-3";
+        const turboModel = "@cf/openai/whisper-large-v3-turbo";
+        const legacyModel = "@cf/openai/whisper";
+        let result = null;
+        let text = "";
+        let usedVoiceModel = primaryModel;
+
         try {
-          result = await runWithTimeout(
-            env.AI.run(voiceModel, {
-              audio: rawB64,
-              language: lang,
-              task: "transcribe",
-              vad_filter: true,
-              initial_prompt: "বাংলা মেস হিসাব, বাজার, আলু, চাল, ডিম, মিল চালু বা বন্ধ, জমা টাকা।",
-            }),
-            20000
-          );
+          if (primaryModel.includes("deepgram")) {
+            result = await runWithTimeout(
+              env.AI.run(primaryModel, {
+                audio: { body: new Response(audioBytes).body, contentType: mimeType },
+                language: lang,
+                smart_format: true,
+                punctuate: true,
+                numerals: true,
+              }),
+              25000
+            );
+          } else {
+            const wOpts = { audio: rawB64, task: "transcribe", vad_filter: false };
+            if (lang !== "multi" && lang !== "auto") wOpts.language = lang;
+            result = await runWithTimeout(env.AI.run(primaryModel, wOpts), 25000);
+          }
+          text = extractTranscript(result);
         } catch (err1) {
-          usedVoiceModel = fallbackVoiceModel;
-          const bin = atob(rawB64);
-          const arr = new Array(bin.length);
-          for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+          text = "";
+        }
+
+        if (!text) {
+          usedVoiceModel = turboModel;
+          try {
+            result = await runWithTimeout(
+              env.AI.run(turboModel, {
+                audio: rawB64,
+                task: "transcribe",
+                vad_filter: false,
+              }),
+              25000
+            );
+            text = extractTranscript(result);
+          } catch (err2) {
+            text = "";
+          }
+        }
+
+        if (!text) {
+          usedVoiceModel = legacyModel;
+          const arr = Array.from(audioBytes);
           result = await runWithTimeout(
-            env.AI.run(fallbackVoiceModel, { audio: arr }),
+            env.AI.run(legacyModel, { audio: arr }),
             20000
           );
+          text = extractTranscript(result);
         }
-        const text = String((result && result.text) || "").trim();
+
         return jsonResponse({ ok: true, text: text, modelUsed: usedVoiceModel });
       } catch (err) {
         return jsonResponse({ error: (err && err.message) || "Voice transcription failed" }, 500);
