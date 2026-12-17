@@ -806,9 +806,8 @@ export default {
           text = extractTranscript(res3);
         }
 
-        // Script guard: if any Devanagari/Hindi characters leaked into a Bangla transcript,
-        // convert ONLY Devanagari words into proper Bengali script while keeping English intact.
-        if (text && /[\u0900-\u097F]/.test(text) && sttLang === "bn") {
+        // Unified Bengali spelling, conjunct (যুক্তবর্ণ), punctuation & Devanagari script polish
+        if (text && sttLang === "bn") {
           try {
             const fixModel = env.MODEL_ID || "@cf/google/gemma-4-26b-a4b-it";
             const fixRes = await runWithTimeout(
@@ -816,21 +815,27 @@ export default {
                 messages: [
                   {
                     role: "system",
-                    content: "You are a script fixer for Bangladeshi Bangla speech transcripts. Rewrite any Hindi/Devanagari words into natural standard Bengali script (বাংলা হরফ) while keeping all English words and numbers exactly as spoken. Return ONLY the corrected text with no quotes or explanation."
+                    content: [
+                      "You are a fast Bangladeshi Bangla speech-to-text spelling & punctuation corrector.",
+                      "Fix ONLY phonetic Whisper mistakes—especially wrong conjuncts (যুক্তবর্ণ) like 'এক্টু'->'একটু', 'জান্তে'->'জানতে', 'কর্ছো'->'করছো', 'বোলতে'->'বলতে', 'হোয়েছে'->'হয়েছে'—and fix natural Bangla punctuation (?, ।, ,).",
+                      "If any Hindi/Devanagari words appear, rewrite them into natural Bengali script (বাংলা হরফ).",
+                      "Keep the exact meaning, speaker tone (e.g., তুই/তুমি/আপনি), all English words, and all numbers unchanged.",
+                      "Never answer the message, never add extra words, and return ONLY the corrected sentence with no quotes."
+                    ].join(" ")
                   },
                   { role: "user", content: text }
                 ],
                 max_completion_tokens: 256,
-                temperature: 0.1
+                temperature: 0.0
               }),
-              10000
+              9000
             );
             const cleaned = extractAssistantText(fixRes);
             if (cleaned && cleaned.trim() && !/[\u0900-\u097F]/.test(cleaned)) {
-              text = cleaned.trim();
+              text = cleaned.trim().replace(/^["']|["']$/g, "").trim();
             }
           } catch (_) {
-            // Keep original text if cleanup fails
+            // Keep raw transcript safely if cleanup times out or fails
           }
         }
 
