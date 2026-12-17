@@ -684,7 +684,9 @@ export default {
           return jsonResponse({ error: "Missing audioBase64" }, 400);
         }
         const mimeType = String(body.mimeType || "audio/wav").trim() || "audio/wav";
-        const lang = String(body.language || "multi").trim() || "multi";
+        const requestedLang = String(body.language || "bn").trim().toLowerCase();
+        // Never pass "multi" to Deepgram Nova-3 for Bangla speakers because it maps Bangla to Hindi/Devanagari.
+        const sttLang = requestedLang === "en" ? "en" : "bn";
         const bin = atob(rawB64);
         const audioBytes = new Uint8Array(bin.length);
         for (let i = 0; i < bin.length; i++) audioBytes[i] = bin.charCodeAt(i);
@@ -711,7 +713,7 @@ export default {
             result = await runWithTimeout(
               env.AI.run(primaryModel, {
                 audio: { body: new Response(audioBytes).body, contentType: mimeType },
-                language: lang,
+                language: sttLang,
                 smart_format: true,
                 punctuate: true,
                 numerals: true,
@@ -719,9 +721,18 @@ export default {
               25000
             );
           } else {
-            const wOpts = { audio: rawB64, task: "transcribe", vad_filter: false };
-            if (lang !== "multi" && lang !== "auto") wOpts.language = lang;
-            result = await runWithTimeout(env.AI.run(primaryModel, wOpts), 25000);
+            result = await runWithTimeout(
+              env.AI.run(primaryModel, {
+                audio: rawB64,
+                language: sttLang,
+                task: "transcribe",
+                vad_filter: false,
+                initial_prompt: sttLang === "bn"
+                  ? "বাংলা ও ইংরেজি মিশ্র মেস কথোপকথন। বাজার, আলু, চাল, ডিম, meal rate, ব্লাড গ্রুপ, জমা টাকা।"
+                  : "MessMate meal management and English/Bangla conversation.",
+              }),
+              25000
+            );
           }
           text = extractTranscript(result);
         } catch (err1) {
@@ -734,8 +745,12 @@ export default {
             result = await runWithTimeout(
               env.AI.run(turboModel, {
                 audio: rawB64,
+                language: sttLang,
                 task: "transcribe",
                 vad_filter: false,
+                initial_prompt: sttLang === "bn"
+                  ? "বাংলা অক্ষরে লিখুন: বাজার, আলু, চাল, ডিম, মিল চালু বা বন্ধ, জমা টাকা, হিসাব।"
+                  : "Clear English speech.",
               }),
               25000
             );
@@ -755,7 +770,35 @@ export default {
           text = extractTranscript(result);
         }
 
-        return jsonResponse({ ok: true, text: text, modelUsed: usedVoiceModel });
+        // Script guard: if any Devanagari/Hindi characters leaked into a Bangla transcript,
+        // convert ONLY Devanagari words into proper Bengali script while keeping English words intact.
+        if (text && /[\u0900-\u097F]/.test(text) && sttLang === "bn") {
+          try {
+            const fixModel = env.MODEL_ID || "@cf/google/gemma-4-26b-a4b-it";
+            const fixRes = await runWithTimeout(
+              env.AI.run(fixModel, {
+                messages: [
+                  {
+                    role: "system",
+                    content: "You are a script fixer for Bangladeshi Bangla speech transcripts. The speech-to-text mistakenly wrote Bangla words using Hindi/Devanagari letters. Rewrite the text into natural standard Bengali script (বাংলা হরফ) while keeping all English words and numbers exactly as spoken. Return ONLY the corrected text with no quotes or explanation."
+                  },
+                  { role: "user", content: text }
+                ],
+                max_completion_tokens: 256,
+                temperature: 0.1
+              }),
+              10000
+            );
+            const cleaned = extractAssistantText(fixRes);
+            if (cleaned && cleaned.trim() && !/[\u0900-\u097F]/.test(cleaned)) {
+              text = cleaned.trim();
+            }
+          } catch (_) {
+            // Keep original text if cleanup fails
+          }
+        }
+
+        return jsonResponse({ ok: true, text: text, modelUsed: usedVoiceModel, language: sttLang });
       } catch (err) {
         return jsonResponse({ error: (err && err.message) || "Voice transcription failed" }, 500);
       }
