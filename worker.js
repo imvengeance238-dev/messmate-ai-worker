@@ -688,7 +688,6 @@ export default {
         }
         const mimeType = String(body.mimeType || "audio/wav").trim() || "audio/wav";
         const requestedLang = String(body.language || "bn").trim().toLowerCase();
-        // Never pass "multi" to Deepgram Nova-3 for Bangla speakers because it maps Bangla to Hindi/Devanagari.
         const sttLang = requestedLang === "en" ? "en" : "bn";
         const bin = atob(rawB64);
         const audioBytes = new Uint8Array(bin.length);
@@ -704,17 +703,62 @@ export default {
           return "";
         };
 
-        const primaryModel = env.VOICE_MODEL_ID || "@cf/deepgram/nova-3";
-        const turboModel = "@cf/openai/whisper-large-v3-turbo";
-        const legacyModel = "@cf/openai/whisper";
-        let result = null;
         let text = "";
-        let usedVoiceModel = primaryModel;
+        let usedVoiceModel = "";
+        let groqError = "";
 
-        try {
-          if (primaryModel.includes("deepgram")) {
-            result = await runWithTimeout(
-              env.AI.run(primaryModel, {
+        // 1. Primary: Groq Whisper Large v3 (1.55B) — free tier, fast, high accuracy
+        const groqKey = String(env.GROQ_API_KEY || "").trim();
+        if (groqKey) {
+          const groqModel = env.GROQ_VOICE_MODEL || "whisper-large-v3";
+          try {
+            const ext = mimeType.includes("m4a") || mimeType.includes("mp4") ? "m4a"
+              : mimeType.includes("ogg") ? "ogg"
+              : mimeType.includes("webm") ? "webm"
+              : mimeType.includes("mpeg") || mimeType.includes("mp3") ? "mp3"
+              : "wav";
+            const form = new FormData();
+            form.append("file", new Blob([audioBytes], { type: mimeType }), "voice." + ext);
+            form.append("model", groqModel);
+            form.append("language", sttLang);
+            form.append("response_format", "json");
+            form.append("temperature", "0");
+            form.append(
+              "prompt",
+              sttLang === "bn"
+                ? "বাংলাদেশি বাংলা ও ইংরেজি মিশ্র কথোপকথন। মেস, বাজার, আলু, চাল, ডাল, ডিম, তেল, মিল, জমা, হিসাব, meal rate, cost।"
+                : "Clear English speech about MessMate meal and expense tracking."
+            );
+
+            const gResp = await runWithTimeout(
+              fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
+                method: "POST",
+                headers: {
+                  Authorization: "Bearer " + groqKey,
+                },
+                body: form,
+              }),
+              25000
+            );
+            if (gResp.ok) {
+              const gJson = await gResp.json();
+              text = String((gJson && gJson.text) || "").trim();
+              if (text) usedVoiceModel = "groq:" + groqModel;
+            } else {
+              groqError = "Groq HTTP " + gResp.status;
+            }
+          } catch (errG) {
+            groqError = (errG && errG.message) || "Groq failed";
+          }
+        }
+
+        // 2. Fallback: Cloudflare Deepgram Nova-3
+        if (!text) {
+          const cfPrimary = env.VOICE_MODEL_ID || "@cf/deepgram/nova-3";
+          usedVoiceModel = cfPrimary;
+          try {
+            const res1 = await runWithTimeout(
+              env.AI.run(cfPrimary, {
                 audio: { body: new Response(audioBytes).body, contentType: mimeType },
                 language: sttLang,
                 smart_format: true,
@@ -723,30 +767,18 @@ export default {
               }),
               25000
             );
-          } else {
-            result = await runWithTimeout(
-              env.AI.run(primaryModel, {
-                audio: rawB64,
-                language: sttLang,
-                task: "transcribe",
-                vad_filter: false,
-                initial_prompt: sttLang === "bn"
-                  ? "বাংলা ও ইংরেজি মিশ্র মেস কথোপকথন। বাজার, আলু, চাল, ডিম, meal rate, ব্লাড গ্রুপ, জমা টাকা।"
-                  : "MessMate meal management and English/Bangla conversation.",
-              }),
-              25000
-            );
+            text = extractTranscript(res1);
+          } catch (_) {
+            text = "";
           }
-          text = extractTranscript(result);
-        } catch (err1) {
-          text = "";
         }
 
+        // 3. Fallback: Cloudflare Whisper Large v3 Turbo
         if (!text) {
-          usedVoiceModel = turboModel;
+          usedVoiceModel = "@cf/openai/whisper-large-v3-turbo";
           try {
-            result = await runWithTimeout(
-              env.AI.run(turboModel, {
+            const res2 = await runWithTimeout(
+              env.AI.run(usedVoiceModel, {
                 audio: rawB64,
                 language: sttLang,
                 task: "transcribe",
@@ -757,24 +789,25 @@ export default {
               }),
               25000
             );
-            text = extractTranscript(result);
-          } catch (err2) {
+            text = extractTranscript(res2);
+          } catch (_) {
             text = "";
           }
         }
 
+        // 4. Fallback: Legacy Cloudflare Whisper
         if (!text) {
-          usedVoiceModel = legacyModel;
+          usedVoiceModel = "@cf/openai/whisper";
           const arr = Array.from(audioBytes);
-          result = await runWithTimeout(
-            env.AI.run(legacyModel, { audio: arr }),
+          const res3 = await runWithTimeout(
+            env.AI.run(usedVoiceModel, { audio: arr }),
             20000
           );
-          text = extractTranscript(result);
+          text = extractTranscript(res3);
         }
 
         // Script guard: if any Devanagari/Hindi characters leaked into a Bangla transcript,
-        // convert ONLY Devanagari words into proper Bengali script while keeping English words intact.
+        // convert ONLY Devanagari words into proper Bengali script while keeping English intact.
         if (text && /[\u0900-\u097F]/.test(text) && sttLang === "bn") {
           try {
             const fixModel = env.MODEL_ID || "@cf/google/gemma-4-26b-a4b-it";
@@ -783,7 +816,7 @@ export default {
                 messages: [
                   {
                     role: "system",
-                    content: "You are a script fixer for Bangladeshi Bangla speech transcripts. The speech-to-text mistakenly wrote Bangla words using Hindi/Devanagari letters. Rewrite the text into natural standard Bengali script (বাংলা হরফ) while keeping all English words and numbers exactly as spoken. Return ONLY the corrected text with no quotes or explanation."
+                    content: "You are a script fixer for Bangladeshi Bangla speech transcripts. Rewrite any Hindi/Devanagari words into natural standard Bengali script (বাংলা হরফ) while keeping all English words and numbers exactly as spoken. Return ONLY the corrected text with no quotes or explanation."
                   },
                   { role: "user", content: text }
                 ],
@@ -801,7 +834,13 @@ export default {
           }
         }
 
-        return jsonResponse({ ok: true, text: text, modelUsed: usedVoiceModel, language: sttLang });
+        return jsonResponse({
+          ok: true,
+          text: text,
+          modelUsed: usedVoiceModel,
+          language: sttLang,
+          ...(groqError ? { groqFallbackReason: groqError } : {})
+        });
       } catch (err) {
         return jsonResponse({ error: (err && err.message) || "Voice transcription failed" }, 500);
       }
