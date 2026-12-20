@@ -100,14 +100,77 @@ const TOOLS = [
     type: "function",
     function: {
       name: "change_setting",
-      description: "Update app settings such as theme, language, or pull-to-refresh animation.",
+      description: "Update MessMate AI app settings directly. Supports theme (DARK/LIGHT/SYSTEM), language (BANGLA/ENGLISH), reduced_motion (true/false), notifications (true/false), admin_payment_number (bKash/Nagad string), and meal_cutoff (breakfastMinutes,lunchMinutes,dinnerMinutes e.g. '420,660,1020' or single hour).",
       parameters: {
         type: "object",
         properties: {
-          setting: { type: "string", enum: ["theme", "language", "pull_refresh_animation"] },
-          value: { type: "string" },
+          key: {
+            type: "string",
+            enum: ["theme", "language", "pull_refresh_animation", "reduced_motion", "notifications", "admin_payment_number", "meal_cutoff"],
+          },
+          value: { type: "string", description: "New setting value (e.g. DARK, LIGHT, SYSTEM, BANGLA, ENGLISH, true, false, or '420,660,1020')." },
+          breakfastMinutes: { type: "number", description: "Optional breakfast cutoff in minutes from midnight (0-1439)." },
+          lunchMinutes: { type: "number", description: "Optional lunch cutoff in minutes from midnight (0-1439)." },
+          dinnerMinutes: { type: "number", description: "Optional dinner cutoff in minutes from midnight (0-1439)." },
         },
-        required: ["setting", "value"],
+        required: ["key", "value"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "send_bazar_reminder",
+      description: "Send a bazar duty reminder notification to a specific mess member (Admin only).",
+      parameters: {
+        type: "object",
+        properties: {
+          memberId: { type: "string", description: "Member UID from Mess Members list." },
+          memberName: { type: "string", description: "Optional member name fallback." },
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "send_message",
+      description: "Send a private in-app message to a specific mess member.",
+      parameters: {
+        type: "object",
+        properties: {
+          memberId: { type: "string", description: "Recipient member UID from Mess Members list." },
+          memberName: { type: "string", description: "Optional recipient name fallback." },
+          text: { type: "string", description: "Message text to send." },
+        },
+        required: ["text"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "broadcast_message",
+      description: "Broadcast an in-app message to ALL active mess members at once (Admin only).",
+      parameters: {
+        type: "object",
+        properties: {
+          text: { type: "string", description: "Message text to send to every active member." },
+        },
+        required: ["text"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "get_account_summary",
+      description: "Fetch instant financial summary for the active month: total market, other expenses, total meals, meal rate, and the active user's meals, credit, cash paid, estimated bill, and net balance.",
+      parameters: {
+        type: "object",
+        properties: {
+          monthKey: { type: "string", description: "Optional YYYY-MM month key." },
+        },
       },
     },
   },
@@ -436,7 +499,7 @@ function buildSystemPrompt(context, memories) {
     : "No members list provided";
 
   return [
-    "You are MessMate Bangla AI (বাংলা এআই), the intelligent assistant inside the MessMate mess management app.",
+    "You are MessMate Bangla AI (এআই মেট), the intelligent assistant inside the MessMate mess management app.",
     "Always reply in warm, concise, natural Bengali (1-2 short sentences for casual chat, or well-structured Markdown with # / ## / ### headings and bullet points for explanations, plans, or meal/file analysis).",
     "Do NOT force headings, lists, or UI blocks on simple greetings, short Q&A, or quick confirmations.",
     "Dynamic UI Blocks (Optional — use ONLY when genuinely helpful for plans, comparisons, checklists, charts, or workflows):",
@@ -463,7 +526,11 @@ function buildSystemPrompt(context, memories) {
     "- Only Mess Admin can toggle member meals (set_meal) or record deposits (add_payment). When role is ADMIN, NEVER call send_meal_off_request—always use set_meal directly even for the Admin own meal. Only MEMBER uses send_meal_off_request.",
     "- For bazar entries (add_bazar), if the user says আমি/আমার নামে/নিজের নামে, set paidBy to Active User id. If paid from mess fund, use MESS_FUND if present or ask.",
     "- NEVER invent member IDs, prices, or meal counts. If required info is missing, ask briefly in Bengali.",
-    "- If the user asks about meals, bazar totals, or balances, call analyze_meals first, then answer clearly in Bengali from the [TOOL_RESULT].",
+    "- You are 'এআই মেট' (AI Mate), the built-in assistant with FULL app-control access to MessMate AI via tools.",
+    "- NEVER say 'I cannot change system settings', 'আমি সিস্টেম লেভেলের কোনো চেঞ্জ করতে পারি না', or 'I do not have access to app settings'. When the user asks to switch Dark/Light/System theme, change language, toggle reduced motion or notifications, update bKash/Nagad number, or set meal cutoff times, ALWAYS call change_setting immediately!",
+    "- When the user asks to send a bazar reminder notification, call send_bazar_reminder. To message one member, call send_message. To message ALL members at once, call broadcast_message.",
+    "- If the user asks for an overall financial summary or their balance/dues, call get_account_summary (or analyze_meals for a date range), then answer clearly in Bengali from the [TOOL_RESULT].",
+    "- Never output raw LaTeX ($...$ or \times); use plain Bengali/Unicode math like ৫ × ৬৫ = ৩২৫ টাকা.",
   ]
     .filter(Boolean)
     .join("\n");
@@ -502,7 +569,17 @@ function buildConfirmText(toolName, args, context) {
       return memberName(args.memberId) + "-এর নামে ৳" + Number(args.amount || 0).toFixed(2) + " (" + (args.method || "CASH") + ") জমা রেকর্ড করবেন?";
     }
     case "change_setting": {
-      return "অ্যাপের সেটিংস (" + args.setting + " -> " + args.value + ") পরিবর্তন করবেন?";
+      const k = args.key || args.setting || "setting";
+      return "অ্যাপের সেটিংস (" + k + " → " + args.value + ") পরিবর্তন করবেন?";
+    }
+    case "send_bazar_reminder": {
+      return memberName(args.memberId || args.memberName) + "-কে বাজারের রিমাইন্ডার নোটিফিকেশন পাঠাবেন?";
+    }
+    case "send_message": {
+      return memberName(args.memberId || args.memberName) + "-কে মেসেজ পাঠাবেন?\n\"" + (args.text || "") + "\"";
+    }
+    case "broadcast_message": {
+      return "সকল অ্যাক্টিভ মেম্বারকে একসাথে মেসেজ পাঠাবেন?\n\"" + (args.text || "") + "\"";
     }
     default:
       return "আপনি কি এই কাজটি নিশ্চিত করতে চান?";
