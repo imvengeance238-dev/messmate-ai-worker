@@ -271,7 +271,8 @@ async function persistChatTurn(env, userId, messId, sessionId, userPrompt, assis
   if (!userId || !sessionId) return;
   const now = Date.now();
   const title = makeChatTitle(userPrompt || assistantReply);
-  const attJson = Array.isArray(attachments) && attachments.length > 0 ? JSON.stringify(attachments) : null;
+  const safeAtts = Array.isArray(attachments) ? attachments.map(function (a) { return { id: a.id || (a.uploadedFile && a.uploadedFile.id) || "", name: a.name || "file", mimeType: a.mimeType || "application/octet-stream", sizeBytes: a.sizeBytes || (a.uploadedFile && a.uploadedFile.sizeBytes) || 0, r2Key: a.r2Key || (a.uploadedFile && a.uploadedFile.r2Key) || "" }; }) : [];
+  const attJson = safeAtts.length > 0 ? JSON.stringify(safeAtts) : null;
 
   if (env.DB) {
     try {
@@ -789,9 +790,38 @@ export default {
         promptForSave = lastMsg.content;
       }
 
+      let plainTextFallbackMessages = null;
       if (attachments.length > 0 && lastMsg && lastMsg.role === "user" && !isPostToolResult) {
-        const attNames = attachments.map(function (a) { return a.name || "file"; }).join(", ");
-        lastMsg.content = lastMsg.content + "\n[Attached files: " + attNames + "]";
+        const textParts = [];
+        const imageParts = [];
+        const otherNames = [];
+        for (const a of attachments) {
+          const aName = a.name || "file";
+          const aMime = String(a.mimeType || "application/octet-stream");
+          const b64 = a.imageBase64 ? String(a.imageBase64).replace(/^data:[^;]+;base64,/, "") : "";
+          if (b64 && (aMime.indexOf("image/") === 0 || /\.(png|jpe?g|webp|gif)$/i.test(aName))) {
+            imageParts.push({
+              type: "image_url",
+              image_url: { url: "data:" + (aMime.indexOf("image/") === 0 ? aMime : "image/jpeg") + ";base64," + b64 },
+            });
+          } else if (a.textContent) {
+            textParts.push("[File: " + aName + "]\n" + String(a.textContent).slice(0, 8000));
+          } else {
+            otherNames.push(aName + " (" + aMime + ")");
+          }
+        }
+        let enrichedText = String(lastMsg.content || "");
+        if (textParts.length > 0) enrichedText += "\n\n" + textParts.join("\n\n");
+        if (otherNames.length > 0) enrichedText += "\n[Attached files: " + otherNames.join(", ") + "]";
+        plainTextFallbackMessages = [{ role: "system", content: systemPrompt }].concat(
+          trimmedHistory.slice(0, -1),
+          [{ role: "user", content: enrichedText + (imageParts.length ? "\n[Attached " + imageParts.length + " image(s)]" : "") }]
+        );
+        if (imageParts.length > 0) {
+          lastMsg.content = [{ type: "text", text: enrichedText }].concat(imageParts);
+        } else {
+          lastMsg.content = enrichedText;
+        }
       }
 
       const aiPayload = {
@@ -817,7 +847,7 @@ export default {
         usedModel = fallbackModel;
         engineLabel = "Llama 3.3 70B";
         const fallbackPayload = {
-          messages: aiPayload.messages,
+          messages: plainTextFallbackMessages || aiPayload.messages,
           max_completion_tokens: 1000,
           temperature: 0.25,
         };
